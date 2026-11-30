@@ -1,0 +1,14 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net9.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <AssemblyName>profiler-os</AssemblyName>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../Profiler.Core/Profiler.Core.csproj" />
+    <ProjectReference Include="../Profiler.Mac/Profiler.Mac.csproj" />
+    <ProjectReference Include="../Profiler.Windows/Profiler.Windows.csproj" />
+  </ItemGroup>
+</Project>
