@@ -8,6 +8,8 @@
   </PropertyGroup>
   <ItemGroup>
     <ProjectReference Include="../Profiler.Core/Profiler.Core.csproj" />
+    <ProjectReference Include="../Profiler.Host/Profiler.Host.csproj" />
+    <ProjectReference Include="../Profiler.Cpu/Profiler.Cpu.csproj" />
     <ProjectReference Include="../Profiler.Mac/Profiler.Mac.csproj" />
     <ProjectReference Include="../Profiler.Windows/Profiler.Windows.csproj" />
   </ItemGroup>

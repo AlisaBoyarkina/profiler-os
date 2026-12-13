@@ -20,6 +20,8 @@
   </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="../../src/Profiler.Core/Profiler.Core.csproj" />
+    <ProjectReference Include="../../src/Profiler.Host/Profiler.Host.csproj" />
+    <ProjectReference Include="../../src/Profiler.Cpu/Profiler.Cpu.csproj" />
     <ProjectReference Include="../../src/Profiler.Cli/Profiler.Cli.csproj" />
     <ProjectReference Include="../../src/Profiler.Mac/Profiler.Mac.csproj" />
     <ProjectReference Include="../../src/Profiler.Windows/Profiler.Windows.csproj" />

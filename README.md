@@ -1,104 +1,263 @@
-# profiler-os — компонент ОС в профайлере
+# profiler-os — CPU-профайлер для .NET
 
-Учебный проект: сбор метрик операционной системы во время работы программы.
-Часть общего профайлера команды. Реализация — .NET 9.
+Учебный проект: профайлер запускает **внешнюю** программу-обработчик, снимает
+статику процессора и динамику его загрузки и отдаёт данные оркестратору.
+Ответ на вопрос «почему одна и та же программа на одном ПК быстрая, а на
+другом — медленная» строится на сравнении этих метрик.
 
-## Ключевая идея: ядро одно, платформы разные
+Проект работает на **macOS (ARM64)** и **Windows (x64/x86)**, .NET 9.
 
-Команда работает на Windows (x64/x86), у меня macOS (ARM64) — как и просил
-преподаватель. Поэтому проект разделён на общее ядро и платформенные
-реализации:
+## Архитектура — модульный монолит
 
 ```
 src/
-├── Profiler.Core/       общие типы: MetricsSnapshot, IMetricsSource, IMetricsSink
-├── Profiler.Mac/        MacMetricsSource — Process + P/Invoke getrusage
-├── Profiler.Windows/    WindowsMetricsSource — GetProcessMemoryInfo + GetProcessIoCounters
-└── Profiler.Cli/        нагрузки, вывод (CSV/консоль), запуск
+├── Profiler.Core/          общие модели: RunReport, CpuSample, CpuStaticInfo,
+│                           EnvironmentInfo, CpuMath, JsonReport
+├── Profiler.Cpu/           ProcessCpuSampler — динамика CPU целевого процесса
+├── Profiler.Host/          запуск внешней программы, PID/handle, stdout/stderr
+├── Profiler.Mac/           MacMetricsSource + MacCpuInfoSource (sysctl)
+├── Profiler.Windows/       WindowsMetricsSource + WindowsCpuInfoSource (Win32)
+├── Profiler.Cli/           CLI: run <path> или старые нагрузки
+├── Profiler.Orchestrator/  читает JSON, строит SVG-графики и summary.csv
+├── Handlers.Common/        общая вычислительная работа обработчиков
+├── Handlers.SingleThread/  однопоточный обработчик
+└── Handlers.MultiThread/   многопоточный обработчик
 ```
 
-`Profiler.Core` не знает ни про одну ОС. Любая платформа добавляет свою
-реализацию `IMetricsSource` — и всё остальное работает без изменений.
+Ключевое разделение:
 
-## Что делает CLI
+- **сбор** метрик не знает, куда они пойдут;
+- **вывод** (JSON/CSV/консоль) не знает, откуда взялись числа;
+- **оркестратор** не знает, как устроен профайлер, — он читает только JSON.
 
-Запускает одну из трёх нагрузок, каждые N миллисекунд снимает метрики процесса
-и пишет их в CSV. По этому файлу строятся графики «до/после».
+## Что собирает CPU-модуль
 
-| Нагрузка | Что делает | Что проверяем |
+### Статические характеристики
+
+| Метрика | macOS | Windows |
 |---|---|---|
-| `sequential` | обычный цикл по массиву | базовая линия, одно ядро |
-| `parallel` | `Parallel.For` по тому же массиву | потоки, переключения, кэш |
-| `alloc` | цикл с аллокацией буфера на каждом шаге | давление на GC, страничные отказы |
+| Модель / производитель | `sysctl machdep.cpu.brand_string`, `machdep.cpu.vendor` | реестр `ProcessorNameString`, `VendorIdentifier` |
+| Физические / логические ядра | `hw.physicalcpu`, `hw.logicalcpu` | `GetLogicalProcessorInformation`, `Environment.ProcessorCount` |
+| Базовая частота | `hw.cpufrequency` | реестр `~MHz` |
+| Кэш L1/L2/L3 | `hw.l1icachesize`, `hw.l2cachesize`, `hw.l3cachesize` | `GetLogicalProcessorInformation` |
+| Архитектура | `RuntimeInformation.OSArchitecture` | то же |
+| Фичи | `hw.optional.avx*`, `neon` | — |
 
-## Метрики
+### Динамические метрики целевого процесса
 
-| Метрика | macOS | Windows | Зачем |
+| Метрика | Источник |
+|---|---|
+| `TotalCpuSeconds` | `Process.TotalProcessorTime` — сумма CPU-времени всех потоков |
+| `UserCpuSeconds` | `Process.UserProcessorTime` |
+| `PrivilegedCpuSeconds` | `Process.PrivilegedProcessorTime` |
+| `CpuPercent` | `Δcpu / Δwall / N * 100` |
+| `ThreadCount` | `Process.Threads` |
+| `Threads[]` | `ProcessThread.TotalProcessorTime`, `ThreadState` |
+| `WorkingSetBytes` | `Process.WorkingSet64` |
+| `PrivateBytes` | `Process.PrivateMemorySize64` |
+| `EnvironmentInfo` | ОС, версия, .NET, архитектура, число CPU, страница, машина |
+
+> **Важно:** `CpuPercent` нормализован: **100 % = все логические процессоры**.
+> Одно полностью занятое ядро на 10-ядерной машине — это **10 %**.
+> `TotalCpuSeconds` — это сумма потоков, она может быть больше wall-clock.
+
+## Быстрый старт
+
+```bash
+cd profiler-os
+dotnet build -c Release
+dotnet test -c Release
+```
+
+### 1. Собрать обработчики
+
+```bash
+dotnet build -c Release src/Handlers.SingleThread
+dotnet build -c Release src/Handlers.MultiThread
+```
+
+Проверить вручную:
+
+```bash
+./src/Handlers.SingleThread/bin/Release/net9.0/Handlers.SingleThread --size 5000000 --repeat 2
+./src/Handlers.MultiThread/bin/Release/net9.0/Handlers.MultiThread   --size 5000000 --repeat 2
+```
+
+Оба печатают JSON: `mode`, `size`, `repeat`, `elapsedMs`, `cpuMs`, `checksum`.
+`checksum` не зависит от порядка обхода, поэтому одно- и многопоточная версии
+должны дать одинаковое число.
+
+### 2. Запустить профайлер на обработчике
+
+macOS/Linux:
+
+```bash
+./src/Profiler.Cli/bin/Release/net9.0/profiler-os run \
+  ./src/Handlers.SingleThread/bin/Release/net9.0/Handlers.SingleThread \
+  --interval 100 --output single.json -- --size 5000000 --repeat 2
+```
+
+Windows:
+
+```powershell
+src\Profiler.Cli\bin\Release\net9.0\profiler-os.exe run `
+  src\Handlers.SingleThread\bin\Release\net9.0\Handlers.SingleThread.exe `
+  --interval 100 --output single.json -- --size 5000000 --repeat 2
+```
+
+Можно передать `.dll` — профайлер сам запустит `dotnet <dll>`:
+
+```bash
+profiler-os run ./src/Handlers.SingleThread/bin/Release/net9.0/Handlers.SingleThread.dll ...
+```
+
+### 3. Построить графики оркестратором
+
+```bash
+./src/Profiler.Orchestrator/bin/Release/net9.0/profiler-orchestrator single.json charts
+```
+
+Появятся:
+
+- `charts/cpu.svg` — загрузка CPU;
+- `charts/threads.svg` — число потоков;
+- `charts/memory.svg` — рабочий набор;
+- `charts/threads_cpu.svg` — CPU-время по потокам;
+- `charts/summary.csv` — сводка;
+- `charts/report.html` — всё вместе.
+
+## Пример результатов (Apple M4, 10 логических CPU, .NET 9)
+
+| Прогон | Wall-clock | CPU-время | Средняя загрузка | Пик потоков |
+|---|---|---|---|---|
+| `Handlers.SingleThread` | 1,524 с | 1,434 с | 10,0 % | 8 |
+| `Handlers.MultiThread` | 1,355 с | 11,354 с | 90,7 % | 19 |
+
+Внутренние замеры обработчиков (после прогрева):
+
+| Обработчик | `elapsedMs` | `cpuMs` | checksum |
 |---|---|---|---|
-| Working set | `Process.WorkingSet64` | `GetProcessMemoryInfo` | занятая физическая память |
-| Managed heap | `GC.GetTotalMemory` | `GC.GetTotalMemory` | управляемая куча |
-| CPU time | `Process.TotalProcessorTime` | то же | загрузка ядер |
-| Потоки | `Process.Threads.Count` | то же | цена многопоточности |
-| Page faults | `getrusage` (minor/major) | `PageFaultCount` | подгрузка страниц |
-| Block I/O | `getrusage` | `GetProcessIoCounters` | обращения к диску |
+| single | 941,9 | 942,4 | −4865284052972569490 |
+| multi | 848,4 | 7997,4 | −4865284052972569490 |
 
-Ограничения платформ: на macOS `PrivateMemorySize64` возвращает 0, поэтому
-вместо приватных байтов пишем управляемую кучу. На Windows Win32 отдаёт
-суммарное число отказов без разделения на minor/major — в отчёте это отмечено.
+Что это показывает:
 
-## Запуск
+- многопоточная версия заняла **11,354 с CPU за 1,355 с wall-clock** — в
+  среднем около 8,4 ядра;
+- `cpuMs` обработчика (7997 мс) меньше `CPU-времени` профайлера (11354 мс),
+  потому что профайлер включает **старт .NET, JIT и прогревочный проход**;
+- разница `wall-clock` профайлера и `elapsedMs` обработчика — это не только
+  «задержка запуска»: это старт/JIT/прогрев/останов, то есть разные границы
+  измерения.
 
-```bash
-dotnet run -c Release --project src/Profiler.Cli -- <нагрузка> <размер> <интервал,мс> <csv> <секунды>
+## Как отвечать на вопрос «почему быстро/медленно»
+
+1. Запустить **один и тот же** бинарник на двух ПК с одинаковым входом.
+2. Снять `EnvironmentInfo` + `CpuStaticInfo`: модель, ядра, частоты, кэш, ОС.
+3. Снять динамику: `wall-clock`, `CPU-время`, `CpuPercent`, потоки.
+4. Сравнить:
+   - однопоточная версия: частота, IPC, кэш, JIT;
+   - многопоточная: число ядер, SMT, turbo/thermal, память, NUMA;
+   - среда: ОС, .NET, драйверы, power plan, фон.
+5. Сделать 5–10 прогонов, брать медиану/p95, а не один замер.
+
+`Profiler.Orchestrator` строит графики по JSON — их можно приложить к отчёту.
+
+## JSON-схема
+
+```json
+{
+  "schemaVersion": 1,
+  "runId": "…",
+  "environment": {
+    "osDescription": "…",
+    "osVersion": "…",
+    "frameworkDescription": ".NET 9.0.8",
+    "processArchitecture": "Arm64",
+    "osArchitecture": "Arm64",
+    "processorCount": 10,
+    "is64BitOperatingSystem": true,
+    "systemPageSize": 16384,
+    "machineName": "…",
+    "userName": "…"
+  },
+  "staticCpu": {
+    "name": "Apple M4",
+    "vendor": "Apple",
+    "architecture": "Arm64",
+    "physicalCores": 10,
+    "logicalProcessors": 10,
+    "baseFrequencyMHz": null,
+    "maxFrequencyMHz": null,
+    "l1CacheBytes": 1966080,
+    "l2CacheBytes": 4194304,
+    "l3CacheBytes": null,
+    "features": ["NEON"],
+    "source": "sysctl"
+  },
+  "target": {
+    "path": "…",
+    "arguments": ["--size", "5000000"],
+    "pid": 12345,
+    "exitCode": 0,
+    "wallClockSeconds": 1.524,
+    "cpuSeconds": 1.434,
+    "userCpuSeconds": 1.408,
+    "privilegedCpuSeconds": 0.026,
+    "peakThreadCount": 8,
+    "stdOut": "…",
+    "stdErr": "…",
+    "startedAt": "…",
+    "finishedAt": "…"
+  },
+  "samples": [
+    {
+      "timestamp": "…",
+      "elapsedSeconds": 0.1,
+      "totalCpuSeconds": 0.1,
+      "userCpuSeconds": 0.09,
+      "privilegedCpuSeconds": 0.01,
+      "cpuPercent": 10.0,
+      "threadCount": 8,
+      "workingSetBytes": 12345678,
+      "privateBytes": 0,
+      "threads": [
+        { "id": 123, "cpuSeconds": 0.1, "state": "Running" }
+      ]
+    }
+  ]
+}
 ```
 
+## Старый режим: метрики памяти и страниц
+
+CLI по-прежнему умеет запускать встроенные нагрузки и писать CSV:
+
 ```bash
-dotnet run -c Release --project src/Profiler.Cli -- sequential 3000000 200 metrics_sequential.csv 5
-dotnet run -c Release --project src/Profiler.Cli -- parallel   3000000 200 metrics_parallel.csv   5
-dotnet run -c Release --project src/Profiler.Cli -- alloc      3000000 200 metrics_alloc.csv      5
+profiler-os sequential 4000000 100 metrics_sequential.csv 5
+profiler-os parallel   4000000 100 metrics_parallel.csv   5
+profiler-os alloc      4000000 100 metrics_alloc.csv      5
 ```
 
-Источник метрик выбирается сам: на Windows — `WindowsMetricsSource`,
-на macOS — `MacMetricsSource`.
+Метрики: working set, managed heap, CPU time, потоки, minor/major page faults,
+block I/O. Формат CSV не изменился, старые тесты и графики продолжают работать.
 
-## Результаты (Mac, Apple M4, .NET 9, 5 секунд на нагрузку)
+## Ограничения
 
-| Нагрузка | WS max, МБ | Куча max, МБ | CPU, с | Потоков | Minor faults | Major faults |
-|---|---|---|---|---|---|---|
-| sequential | 111,4 | 46,2 | 5,15 | 14 | 268 721 | 6 |
-| parallel | 117,2 | 69,8 | 28,90 | 25 | 379 386 | 1 |
-| alloc | 52,0 | 8,0 | 5,18 | 13 | 14 581 | 1 |
+- `CpuPercent` нормализован на все логические процессоры; одно ядро = `100/N %`.
+- `PrivateMemorySize64` на macOS может быть 0 — это ограничение платформы.
+- Детальные аппаратные счётчики (IPC, cache misses) не снимаются: для них нужен
+  ETW/`PerfView` или отдельный сэмплер. Сейчас проект отвечает на вопрос
+  «сколько CPU и потоков», а не «какая инструкция тормозит».
+- Windows-исходники CPU-статики написаны по документации Win32; первый прогон
+  нужно сделать на Windows.
+- `Process.Handle` есть только на Windows; на macOS используется PID.
 
-## Что из этого следует
+## Тесты
 
-1. **`parallel` съел 28,9 с процессорного времени за 5 с настенных** — почти
-   6 ядер. Потоков стало 25, minor faults выросли до 379 тысяч: каждый поток
-   трогает свои страницы. Ускорения по настенному времени нет, потому что
-   задача упирается в память, а не в вычисления.
-2. **`alloc` оказался «легче» `sequential` по памяти**, хотя гипотеза была
-   обратной: он выделяет много маленьких короткоживущих буферов, которые
-   переиспользуются в Gen0, а `sequential` каждый проход выделяет массив на
-   24 МБ — новые страницы, новые отказы (268 тысяч против 14 тысяч).
-3. **Вывод для отчёта:** страничные отказы определяются не количеством
-   аллокаций, а объёмом **новой** памяти. Измерение опровергло ожидание — это
-   главный аргумент в пользу профайлера.
+```bash
+dotnet test -c Release
+```
 
-## Как это подключает команда
-
-1. Добавить ссылку на `src/Profiler.Core/Profiler.Core.csproj`.
-2. Использовать `IMetricsSource` и `MetricsSnapshot` — это точка стыковки.
-3. Свою платформу реализовать по образцу `Profiler.Windows/WindowsMetricsSource.cs`
-   (он уже написан, но **на macOS не запускался** — первый прогон и отладка
-   на Windows).
-4. Вывод (CSV, консоль, график) подключается как `IMetricsSink` и не требует
-   правок в сборщике метрик.
-
-## Защита: короткие ответы
-
-- *Почему такое разделение проектов?* — ядро не зависит от ОС, платформы
-  взаимозаменяемы; у команды Windows, у меня macOS.
-- *Почему P/Invoke?* — managed API не отдаёт страничные отказы и I/O.
-- *Почему `parallel` не быстрее?* — задача memory-bound; потоки добавляют
-  переключения и конкуренцию за кэш.
-- *Почему у `alloc` меньше отказов?* — маленькие буферы переиспользуются,
-  большие массивы каждый раз занимают новые страницы.
+132 теста: инварианты снимков, CSV, `CpuMath`, JSON round-trip, разбор
+аргументов `run`, `ProcessCpuSampler`, запуск внешнего процесса, macOS-статика.
